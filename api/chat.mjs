@@ -57,6 +57,61 @@ export async function POST(request) {
     model: MODEL,
     messages,
     abortSignal: request.signal,
+    onError: () => {},
   })
-  return result.toTextStreamResponse()
+  const parts = result.fullStream[Symbol.asyncIterator]()
+
+  // Wait for the first text before answering, so a failed model call becomes
+  // a real error response instead of an empty 200 stream.
+  let first
+  try {
+    for (;;) {
+      const { done, value } = await parts.next()
+      if (done) return failed(new Error('Model returned no text'))
+      if (value.type === 'error') return failed(value.error)
+      if (value.type === 'text-delta' && value.delta) {
+        first = value.delta
+        break
+      }
+    }
+  } catch (error) {
+    return failed(error)
+  }
+
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(first))
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await parts.next()
+        if (done) return controller.close()
+        if (value.type === 'error') {
+          console.error('Chat stream error:', value.error)
+          return controller.error(value.error)
+        }
+        if (value.type === 'text-delta' && value.delta) {
+          controller.enqueue(encoder.encode(value.delta))
+        }
+      } catch (error) {
+        controller.error(error)
+      }
+    },
+    cancel() {
+      parts.return?.()
+    },
+  })
+  return new Response(stream, {
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  })
+}
+
+function failed(error) {
+  console.error('Chat model error:', error?.message || error)
+  const status = error?.statusCode === 429 ? 429 : 502
+  return new Response(JSON.stringify({ error: 'Model unavailable' }), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
 }
