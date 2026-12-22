@@ -268,10 +268,35 @@ $('save').onclick=()=>{const n=$('fname').value.trim();S.name=Object.values(T).s
 const h=self.claude?.hot;h?.snapshot(()=>({draft:$('input').value}));
 function start(data){if(data?.draft)$('input').value=data.draft;render()}
 h?.ready?h.ready(start):start(h?.data??{});
+const toDataUrl=b=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(b)});
+const localSample=async(messages,{onText,signal,images}={})=>{
+  const pics=images?.length?await Promise.all(images.map(toDataUrl)):[];
+  const res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages,images:pics}),signal});
+  if(!res.ok||!res.body){const e=new Error('chat failed');e.code=res.status===429?'rate_limited':'failed';throw e}
+  const rd=res.body.getReader(),dec=new TextDecoder();let text='';
+  try{for(;;){const{done,value}=await rd.read();if(done)break;text+=dec.decode(value,{stream:true});onText?.({text})}}
+  catch(err){const e=new Error('stream failed');e.text=text;throw e}
+  if(!text.trim()){const e=new Error('empty');throw e}
+  return{text,sources:[]}};
+localSample.limits=async()=>({images:true,webSearch:false});
+const SR=self.SpeechRecognition||self.webkitSpeechRecognition;
+const SR_LANG={he:'he-IL',en:'en-US',ar:'ar',ru:'ru-RU'};
+const localDictation=()=>{if(!SR)return null;
+  let rec=null,stateCb=()=>{},partCb=()=>{},finCb=()=>{};
+  return{onState:f=>stateCb=f,onPartial:f=>partCb=f,onFinal:f=>finCb=f,
+    start:async()=>{rec=new SR();rec.lang=SR_LANG[S.lang]||'he-IL';rec.interimResults=true;rec.continuous=true;
+      rec.onstart=()=>stateCb({state:'listening'});rec.onend=()=>stateCb({state:'idle'});rec.onerror=()=>stateCb({state:'idle'});
+      rec.onresult=ev=>{let part='';for(let i=ev.resultIndex;i<ev.results.length;i++){const r=ev.results[i];if(r.isFinal)finCb({text:r[0].transcript.trim()});else part+=r[0].transcript}if(part)partCb({text:part})};
+      rec.start()},
+    stop:async()=>{rec?.stop()}}};
 (async()=>{
-  const c=self.claude;if(!c?.use)return;
-  try{sample=await c.use('sample');if(sample){limits=await sample.limits().catch(()=>({}))||{};$('attach').hidden=!limits.images}}catch{}
-  try{dict=await c.use('dictation');if(dict){$('mic').hidden=false;
+  const c=self.claude;
+  try{sample=c?.use?await c.use('sample'):null}catch{}
+  if(!sample)sample=localSample;
+  limits=await sample.limits().catch(()=>({}))||{};$('attach').hidden=!limits.images;
+  try{dict=c?.use?await c.use('dictation'):null}catch{}
+  if(!dict)dict=localDictation();
+  try{if(dict){$('mic').hidden=false;
     let base='';dict.onState(({state})=>{const on=state==='listening';$('mic').classList.toggle('on',on);if(on)base=$('input').value?$('input').value+' ':''});
     dict.onPartial(({text})=>{$('input').value=base+text;grow()});
     dict.onFinal(({text})=>{base=base+text+' ';$('input').value=base;grow()})}}catch{}
